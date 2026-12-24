@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""Deterministic status report for a learning unit.
+
+Dumps everything that is a pure function of the artifacts and the repo, so
+the agent only has to do the genuinely judgment-shaped work (code review,
+verdict, summary). Read-only with respect to learning artifacts; use
+--run-check to also execute the focus task's declared verification command
+and report its side effects.
+
+Report sections: unit, focus task, unit progress, git state, gates,
+evidence, and (with --run-check) the declared check plus its side effects.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+ARTIFACT_ROOT = "specs/guided-learning"
+LABELS = {"L0": "agent-led", "L1": "walkthrough", "L2": "guided", "L3": "learner-led", "L4": "independent"}
+STATUSES = ("done", "in_progress", "blocked", "revisit", "todo")
+
+
+def resolve_unit(target: Path, requested: str | None) -> str:
+    if requested:
+        return requested
+    index_path = target / ARTIFACT_ROOT / "index.json"
+    if not index_path.is_file():
+        raise SystemExit(f"missing {index_path}; pass --unit or run learning-ai-init")
+    index = json.loads(index_path.read_text(encoding="utf-8"))
+    active = [u.get("id") for u in index.get("units", []) if u.get("status") == "active"]
+    if len(active) != 1:
+        raise SystemExit(f"expected exactly one active unit in {index_path} (found: {', '.join(active) or 'none'}); pass --unit")
+    return active[0]
+
+
+def plan_order(data: dict) -> list[dict]:
+    """Tasks in plan order: milestone order, then task_ids within each."""
+    by_id = {t["id"]: t for t in data.get("tasks", [])}
+    ordered: list[dict] = []
+    seen: set[str] = set()
+    for milestone in data.get("milestones", []):
+        for task_id in milestone.get("task_ids", []):
+            task = by_id.get(task_id)
+            if task and task["id"] not in seen:
+                ordered.append(task)
+                seen.add(task["id"])
+    for task in data.get("tasks", []):
+        if task.get("id") not in seen:
+            ordered.append(task)
+            seen.add(task["id"])
+    return ordered
+
+
+def focus_task(data: dict, ordered: list[dict]) -> tuple[dict | None, str]:
+    """(task, reason). in_progress wins; else first unfinished in plan order."""
+    in_progress = [t for t in ordered if t.get("status") == "in_progress"]
+    if len(in_progress) > 1:
+        raise SystemExit(
+            "multiple tasks are in_progress: " + ", ".join(t["id"] for t in in_progress)
+            + "; resolve the ambiguity before running a status check"
+        )
+    if in_progress:
+        return in_progress[0], "status is in_progress (resumed)"
+    for task in ordered:
+        if task.get("status") != "done":
+            return task, "first unfinished task in plan order"
+    return None, "all tasks done; wrap-up candidate"
+
+
+def run_gate(target: Path, script: str) -> tuple[str, int | None]:
+    script_path = Path(__file__).resolve().parent / script
+    if not script_path.is_file():
+        return f"tool failure: {script} is not installed next to learning-ai-status", None
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(script_path), str(target)],
+            capture_output=True, text=True, timeout=120,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f"tool failure: {script} could not run: {exc}", None
+    output = (proc.stdout + proc.stderr).strip()
+    return output, proc.returncode
+
+
+def git(target: Path, *args: str) -> str | None:
+    try:
+        proc = subprocess.run(["git", "-C", str(target), *args], capture_output=True, text=True, timeout=30)
+    except OSError:
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.strip()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Deterministic status report for a learning unit.")
+    parser.add_argument("target", type=Path, help="target project directory")
+    parser.add_argument("--unit", help="unit id (default: the active unit)")
+    parser.add_argument(
+        "--run-check",
+        action="store_true",
+        help="also run the focus task's declared verification command and report side effects",
+    )
+    args = parser.parse_args(argv)
+    target = args.target.expanduser().resolve()
+    unit = resolve_unit(target, args.unit)
+    unit_dir = target / ARTIFACT_ROOT / unit
+
+    tasks_path = unit_dir / "tasks.json"
+    if not tasks_path.is_file():
+        raise SystemExit(f"missing {tasks_path}")
+    data = json.loads(tasks_path.read_text(encoding="utf-8"))
+    ordered = plan_order(data)
+    task, reason = focus_task(data, ordered)
+
+    print(f"unit: {unit}")
+    print(f"focus task: {task['id'] if task else '(none — all done)'} ({reason})")
+    if task:
+        print(f"  title: {task['title']}")
+        print(f"  milestone: {task.get('milestone')}  status: {task.get('status')}  "
+              f"owner: {task.get('owner')}  support: {LABELS.get(task.get('assistance_level', ''), task.get('assistance_level'))}")
+        verification = task.get("verification", {})
+        print(f"  verification: {verification.get('type')} — {verification.get('value')}"
+              + (f"  (coverage_min: {verification['coverage_min']}%)" if "coverage_min" in verification else ""))
+        if task.get("depends_on"):
+            print(f"  depends_on: {', '.join(task['depends_on'])}")
+        if task.get("evidence_refs"):
+            print(f"  evidence_refs: {', '.join(task['evidence_refs'])}")
+        else:
+            print("  evidence_refs: (none — optional)")
+        if task.get("additional_checks"):
+            for check in task["additional_checks"]:
+                print(f"  additional check ({check.get('owner')}, {check.get('status', 'todo')}): {check.get('check')}")
+        verification_value = task.get("verification", {}).get("value", "")
+        if verification_value:
+            reuse = [t["id"] for t in ordered if t is not task and t.get("verification", {}).get("value") == verification_value]
+            if reuse:
+                print(f"  warning: this declared check is reused verbatim by {len(reuse)} other task(s) "
+                      f"({', '.join(reuse[:5])}) — verify it actually exercises this task's deliverable")
+
+    # Unit progress.
+    counts = {s: 0 for s in STATUSES}
+    for t in ordered:
+        counts[t.get("status", "todo")] = counts.get(t.get("status", "todo"), 0) + 1
+    total = len(ordered)
+    print(f"progress: {counts['done']}/{total} done"
+          + "".join(f", {counts[s]} {s}" for s in STATUSES[1:] if counts.get(s)))
+    for milestone in data.get("milestones", []):
+        members = [t for t in ordered if t.get("milestone") == milestone.get("id")]
+        done = sum(1 for t in members if t.get("status") == "done")
+        print(f"  {milestone.get('id')} — {milestone.get('title')}: {done}/{len(members)}")
+    remaining = [t for t in ordered if t.get("status") != "done"]
+    if task and task.get("id") in [t.get("id") for t in remaining]:
+        after_focus = remaining[remaining.index(task) + 1:] if task in remaining else []
+        if after_focus:
+            nxt = after_focus[0]
+            print(f"next after focus: {nxt['id']} — {nxt['title']}")
+        else:
+            print("next after focus: (none — this is the last unfinished task)")
+
+    # Git state.
+    branch = git(target, "status", "--porcelain", "--branch")
+    log = git(target, "log", "--oneline", "-5")
+    porcelain = git(target, "status", "--porcelain", "-uall")
+    print("git state:")
+    if branch is None:
+        print("  (git not available)")
+    else:
+        head = branch.splitlines()[0] if branch else "(no commits)"
+        print(f"  {head}")
+        dirty = [l for l in branch.splitlines()[1:]]
+        print(f"  dirty/untracked entries: {len(dirty)}")
+        for line in dirty[:15]:
+            print(f"    {line}")
+        if len(dirty) > 15:
+            print(f"    ... and {len(dirty) - 15} more")
+        if log:
+            print("  recent commits:")
+            for line in log.splitlines():
+                print(f"    {line}")
+
+    # Gates.
+    print("gates:")
+    for script in ("learning-ai-validate", "learning-ai-check-sync"):
+        output, code = run_gate(target, script)
+        print(f"  {script}: exit={code}")
+        for line in output.splitlines():
+            print(f"    {line}")
+
+    # Evidence inventory.
+    evidence_dir = unit_dir / "evidence"
+    if evidence_dir.is_dir():
+        files = sorted(p.name for p in evidence_dir.iterdir() if p.is_file() and p.name != ".gitkeep")
+        print(f"evidence files: {', '.join(files) if files else '(none)'}")
+
+    # Declared check (optional) with side-effect accounting.
+    if args.run_check:
+        if not task:
+            print("declared check: skipped (no focus task)")
+            return 0
+        command = task.get("verification", {}).get("value", "")
+        vtype = task.get("verification", {}).get("type")
+        if vtype != "command":
+            print(f"declared check: not runnable by script (type {vtype!r}); the agent performs it with the learner")
+            return 0
+        print(f"declared check: {command}")
+        before = set((git(target, "status", "--porcelain", "-uall") or "").splitlines())
+        proc = subprocess.run(command, shell=True, cwd=target, capture_output=True, text=True)
+        output = (proc.stdout + proc.stderr).strip()
+        print(f"  exit={proc.returncode}")
+        for line in output.splitlines()[-30:]:
+            print(f"    {line}")
+        after = set((git(target, "status", "--porcelain", "-uall") or "").splitlines())
+        delta = sorted(after - before)
+        print("side effects of the check:")
+        if delta:
+            for line in delta[:15]:
+                print(f"    {line}")
+            if len(delta) > 15:
+                print(f"    ... and {len(delta) - 15} more")
+        else:
+            print("    (none visible to git)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Render tasks.md from tasks.json, or check that it is in sync.
+
+Usage:
+    learning-ai-render-tasks <target> [--unit U]           # write tasks.md
+    learning-ai-render-tasks <target> [--unit U] --check   # verify; exit 1 on drift
+
+The unit defaults to the single active unit in specs/guided-learning/index.json.
+The render format is documented in bin/learning-ai-init (render_tasks docstring)
+and docs/tasks-artifact-design.md. Never hand-edit tasks.md.
+"""
+from __future__ import annotations
+
+import argparse
+import difflib
+import importlib.machinery  # noqa: F401  (needed for SourceFileLoader below)
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+ARTIFACT_ROOT = "specs/guided-learning"
+
+# Keep the render implementation in one place: init installs/seed-renders
+# tasks.md with the same function, and this script renders/checks it later.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import importlib.util
+
+
+def _load_render_module():
+    path = Path(__file__).resolve().parent / "learning-ai-init"
+    spec = importlib.util.spec_from_loader(
+        "learning_ai_init_render", importlib.machinery.SourceFileLoader("learning_ai_init_render", str(path))
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def resolve_unit(target: Path, requested: str | None) -> str:
+    if requested:
+        return requested
+    index_path = target / ARTIFACT_ROOT / "index.json"
+    if not index_path.is_file():
+        raise SystemExit(f"missing {index_path}; pass --unit or run learning-ai-init")
+    index = json.loads(index_path.read_text(encoding="utf-8"))
+    active = [u.get("id") for u in index.get("units", []) if u.get("status") == "active"]
+    if len(active) != 1:
+        state = ", ".join(active) if active else "none"
+        raise SystemExit(f"expected exactly one active unit in {index_path} (found: {state}); pass --unit")
+    return active[0]
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Render or sync-check tasks.md from tasks.json.")
+    parser.add_argument("target", type=Path, help="target project directory")
+    parser.add_argument("--unit", help="unit id (default: the active unit)")
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="do not write; compare rendered output with the on-disk tasks.md",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    target = args.target.expanduser().resolve()
+    unit = resolve_unit(target, args.unit)
+    tasks_path = target / ARTIFACT_ROOT / unit / "tasks.json"
+    md_path = target / ARTIFACT_ROOT / unit / "tasks.md"
+
+    module = _load_render_module()
+    data = json.loads(tasks_path.read_text(encoding="utf-8"))
+    expected = module.render_tasks(data)
+
+    if args.check:
+        current = md_path.read_text(encoding="utf-8") if md_path.is_file() else ""
+        if current == expected:
+            print(f"ok: {ARTIFACT_ROOT}/{unit}/tasks.md in sync with tasks.json")
+            return 0
+        diff = difflib.unified_diff(
+            current.splitlines(keepends=True),
+            expected.splitlines(keepends=True),
+            fromfile=f"{md_path} (on disk)",
+            tofile=f"{md_path} (expected)",
+        )
+        sys.stdout.writelines(diff)
+        print(
+            "error: tasks.md has drifted from tasks.json; regenerate it or port the edit into tasks.json",
+            file=sys.stderr,
+        )
+        return 1
+
+    md_path.parent.mkdir(parents=True, exist_ok=True)
+    md_path.write_text(expected, encoding="utf-8")
+    print(f"ok: rendered {ARTIFACT_ROOT}/{unit}/tasks.md from tasks.json")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.com/schemas/misconceptions.schema.json",
+  "title": "Misconception log",
+  "type": "object",
+  "required": ["schema_version", "items"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "pattern": "^\\d+\\.\\d+\\.\\d+$"
+    },
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "summary",
+          "first_observed",
+          "evidence_refs",
+          "related_objective_refs",
+          "suggested_objective_refs",
+          "status",
+          "resolution"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "summary": { "type": "string", "minLength": 1 },
+          "first_observed": { "type": "string", "minLength": 1 },
+          "evidence_refs": { "type": "array", "items": { "type": "string" } },
+          "related_objective_refs": { "type": "array", "items": { "type": "string" } },
+          "suggested_objective_refs": { "type": "array", "items": { "type": "string" } },
+          "status": {
+            "enum": ["active", "suggested", "practiced", "integrated", "dismissed"]
+          },
+          "resolution": {
+            "type": "object",
+            "required": ["criteria", "evidence_refs"],
+            "additionalProperties": false,
+            "properties": {
+              "criteria": { "type": "string" },
+              "evidence_refs": { "type": "array", "items": { "type": "string" } }
+            }
+          }
+        }
+      }
+    }
+  }
+}

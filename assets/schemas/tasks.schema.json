@@ -1,0 +1,97 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.com/schemas/tasks.schema.json",
+  "title": "Learning tasks state",
+  "type": "object",
+  "required": ["schema_version", "unit", "milestones", "tasks"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "pattern": "^\\d+\\.\\d+\\.\\d+$"
+    },
+    "unit": {
+      "type": "string",
+      "minLength": 1
+    },
+    "milestones": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "title", "task_ids"],
+        "additionalProperties": false,
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "title": { "type": "string", "minLength": 1 },
+          "task_ids": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    },
+    "tasks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "kind",
+          "title",
+          "milestone",
+          "status",
+          "owner",
+          "assistance_level",
+          "depends_on",
+          "requirement_refs",
+          "learning_objective_refs",
+          "verification",
+          "evidence_refs"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "kind": { "enum": ["project", "pedagogy"] },
+          "title": { "type": "string", "minLength": 1 },
+          "milestone": { "type": "string", "minLength": 1 },
+          "status": { "enum": ["todo", "in_progress", "blocked", "done", "revisit"] },
+          "owner": { "enum": ["learner", "agent", "both"] },
+          "assistance_level": {
+            "$comment": "Learner-facing labels (never the bare code): L0 agent-led, L1 walkthrough, L2 guided, L3 learner-led, L4 independent.",
+            "enum": ["L0", "L1", "L2", "L3", "L4"]
+          },
+          "depends_on": { "type": "array", "items": { "type": "string" } },
+          "requirement_refs": { "type": "array", "items": { "type": "string" } },
+          "learning_objective_refs": { "type": "array", "items": { "type": "string" } },
+          "verification": {
+            "type": "object",
+            "required": ["type", "value"],
+            "additionalProperties": false,
+            "properties": {
+              "type": { "enum": ["command", "explanation", "modification", "debug"] },
+              "value": { "type": "string" },
+              "coverage_min": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 100,
+                "description": "Optional minimum test coverage percent; measured with the command when the tooling supports it."
+              }
+            }
+          },
+          "additional_checks": {
+            "type": "array",
+            "description": "Secondary proof beyond the declared verification. Agent-owned checks are commands the agent runs; learner-owned checks are observations the learner confirms (e.g. in a browser) before the task completes.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["owner", "check"],
+              "properties": {
+                "owner": { "enum": ["agent", "learner"] },
+                "check": { "type": "string", "minLength": 1 },
+                "status": { "enum": ["todo", "done"] }
+              }
+            }
+          },
+          "evidence_refs": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    }
+  }
+}

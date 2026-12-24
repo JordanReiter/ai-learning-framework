@@ -1,0 +1,338 @@
+#!/usr/bin/env python3
+"""Validate learning unit artifacts against schemas.
+
+Artifacts live at specs/guided-learning/<unit>/; framework schemas stay in
+.learning/schemas/. The unit defaults to the single active unit recorded in
+specs/guided-learning/index.json.
+
+Validates learner-profile.json and tasks.json (the canonical task state).
+Outputs one line per artifact checked; exits non-zero on any error.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+
+LEARNING_DIR = ".learning"
+ARTIFACT_ROOT = "specs/guided-learning"
+UNIT_PATTERN = re.compile(r"^[a-z][a-z0-9-]*-\d{3}-[a-z][a-z0-9-]*$")
+
+PROFILE_REQUIRED_FIELDS = [
+    "schema_version",
+    "unit",
+    "target_technologies",
+    "goal",
+    "desired_depth",
+    "setup_in_scope",
+    "testing_goal",
+    "testing_roles",
+    "assessment_style",
+    "constraints",
+    "known",
+    "likely_familiar",
+    "unassessed",
+    "needs_practice",
+    "assumptions",
+]
+PROFILE_ARRAY_FIELDS = [
+    "target_technologies",
+    "constraints",
+    "known",
+    "likely_familiar",
+    "unassessed",
+    "needs_practice",
+    "assumptions",
+]
+DEPTHS = {"unassessed", "exposure", "working", "deep"}
+FAMILIARITY_LEVELS = {"none", "heard_of", "some", "fluent"}
+TASK_STATUSES = {"todo", "in_progress", "blocked", "done", "revisit"}
+
+
+def load_json(path: Path) -> dict:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        raise SystemExit(f"missing file: {path}") from exc
+    except json.JSONDecodeError as exc:
+        raise SystemExit(f"invalid JSON in {path}: {exc}") from exc
+
+
+def schema_validate(data: dict, schema_path: Path, name: str) -> tuple[list[str], bool]:
+    """Validate with jsonschema when available.
+
+    Returns (errors, validated). validated is False when the schema or the
+    jsonschema package is missing, so the caller can fall back to basic checks.
+    """
+    if not schema_path.is_file():
+        return [f"missing schema: {schema_path}"], False
+    try:
+        import jsonschema
+    except ImportError:
+        return [], False
+    schema = load_json(schema_path)
+    try:
+        jsonschema.validate(instance=data, schema=schema)
+    except jsonschema.ValidationError as exc:
+        return [f"{name}: {exc.message}"], True
+    return [], True
+
+
+def basic_profile_errors(data: dict) -> list[str]:
+    """Fallback checks used when the jsonschema package is unavailable."""
+    errors: list[str] = []
+    for field in PROFILE_REQUIRED_FIELDS:
+        if field not in data:
+            errors.append(f"learner-profile.json missing required field: {field}")
+    for field in set(data) - set(PROFILE_REQUIRED_FIELDS):
+        if field != "familiarity":
+            errors.append(f"learner-profile.json has unexpected field: {field}")
+    for field in ("schema_version", "unit", "goal"):
+        if field in data and not isinstance(data[field], str):
+            errors.append(f"learner-profile.json {field} must be a string")
+    if "schema_version" in data and not re.fullmatch(
+        r"\d+\.\d+\.\d+", str(data["schema_version"])
+    ):
+        errors.append("learner-profile.json schema_version must be N.N.N")
+    for field in PROFILE_ARRAY_FIELDS:
+        if field in data and (
+            not isinstance(data[field], list)
+            or any(not isinstance(item, str) for item in data[field])
+        ):
+            errors.append(f"learner-profile.json {field} must be an array of strings")
+    if "desired_depth" in data and data["desired_depth"] not in DEPTHS:
+        errors.append("learner-profile.json desired_depth has invalid value")
+    if "setup_in_scope" in data and data["setup_in_scope"] not in (True, False, None):
+        errors.append("learner-profile.json setup_in_scope must be boolean or null")
+    errors.extend(basic_familiarity_errors(data))
+    roles = data.get("testing_roles")
+    if roles is not None:
+        allowed = {
+            "test_authoring": {"undecided", "agent", "learner-representative", "learner-all"},
+            "test_infrastructure": {"undecided", "agent", "shared", "learner"},
+            "edge_case_regressions": {"undecided", "agent", "learner", "shared"},
+        }
+        if not isinstance(roles, dict):
+            errors.append("learner-profile.json testing_roles must be an object")
+        else:
+            expected = set(allowed)
+            if set(roles) != expected:
+                errors.append("learner-profile.json testing_roles must contain exactly: " + ", ".join(sorted(expected)))
+            for field, choices in allowed.items():
+                if roles.get(field) not in choices:
+                    errors.append(f"learner-profile.json testing_roles.{field} has invalid or missing value")
+    if data.get("testing_goal") not in (True, False, None):
+        errors.append("learner-profile.json testing_goal must be boolean or null")
+    if data.get("assessment_style") not in {"undecided", "code_first", "explanation", "mixed"}:
+        errors.append("learner-profile.json assessment_style has invalid value")
+    return errors
+
+
+def basic_familiarity_errors(data: dict) -> list[str]:
+    fam = data.get("familiarity")
+    if fam is None:
+        return []
+    errors: list[str] = []
+    if not isinstance(fam, dict):
+        return ["learner-profile.json familiarity must be an object"]
+    areas = fam.get("areas")
+    if not isinstance(areas, list):
+        errors.append("learner-profile.json familiarity.areas must be an array")
+        return errors
+    for area in areas:
+        if not isinstance(area, dict) or not area.get("area"):
+            errors.append("learner-profile.json familiarity.areas entries need an 'area'")
+            continue
+        level = area.get("level")
+        if level not in FAMILIARITY_LEVELS:
+            errors.append(
+                f"learner-profile.json familiarity area {area.get('area')!r} has invalid level {level!r}"
+            )
+        if area.get("prediction") is not None and not isinstance(area.get("prediction"), str):
+            errors.append(f"learner-profile.json familiarity area {area.get('area')!r} prediction must be a string")
+    history = fam.get("history", [])
+    if not isinstance(history, list):
+        errors.append("learner-profile.json familiarity.history must be an array")
+    else:
+        for item in history:
+            if not isinstance(item, dict):
+                errors.append("learner-profile.json familiarity.history entries must be objects")
+                continue
+            if item.get("from") not in FAMILIARITY_LEVELS or item.get("to") not in FAMILIARITY_LEVELS:
+                errors.append(f"learner-profile.json familiarity.history for {item.get('area')!r} has invalid levels")
+            if item.get("learner_confirmed") is not True:
+                errors.append(f"learner-profile.json familiarity.history for {item.get('area')!r} must be learner-confirmed")
+            if not isinstance(item.get("evidence"), list) or not item["evidence"]:
+                errors.append(f"learner-profile.json familiarity.history for {item.get('area')!r} needs evidence")
+    return errors
+
+
+def basic_tasks_errors(data: dict, unit: str) -> list[str]:
+    """Structural checks for tasks.json; used when jsonschema is unavailable."""
+    errors: list[str] = []
+    for field in ("schema_version", "unit", "milestones", "tasks"):
+        if field not in data:
+            errors.append(f"tasks.json missing required field: {field}")
+    if "schema_version" in data and not re.fullmatch(
+        r"\d+\.\d+\.\d+", str(data["schema_version"])
+    ):
+        errors.append("tasks.json schema_version must be N.N.N")
+    if "unit" in data and data["unit"] != unit:
+        errors.append(f"tasks.json unit is {data['unit']!r}, expected {unit!r}")
+
+    tasks = data.get("tasks", [])
+    milestones = {m.get("id"): m for m in data.get("milestones", []) if isinstance(m, dict)}
+    ids: list[str] = []
+    for task in tasks:
+        if not isinstance(task, dict):
+            errors.append("tasks.json tasks entries must be objects")
+            continue
+        task_id = task.get("id")
+        if not task_id:
+            errors.append("tasks.json task missing id")
+            continue
+        ids.append(task_id)
+        if task.get("status") not in TASK_STATUSES:
+            errors.append(f"tasks.json task {task_id} has invalid status {task.get('status')!r}")
+        milestone = task.get("milestone")
+        if milestone and milestone not in milestones:
+            errors.append(f"tasks.json task {task_id} references unknown milestone {milestone!r}")
+    duplicates = {task_id for task_id in ids if ids.count(task_id) > 1}
+    if duplicates:
+        errors.append(f"tasks.json duplicate task ids: {sorted(duplicates)}")
+
+    for milestone_id, milestone in milestones.items():
+        listed = milestone.get("task_ids", [])
+        for task_id in listed:
+            if task_id not in ids:
+                errors.append(
+                    f"tasks.json milestone {milestone_id} lists unknown task {task_id!r}"
+                )
+        members = [t.get("id") for t in tasks if t.get("milestone") == milestone_id]
+        for task_id in members:
+            if task_id not in listed:
+                errors.append(
+                    f"tasks.json task {task_id} has milestone {milestone_id} but is not in its task_ids"
+                )
+
+    # Dependencies resolve and form no cycles.
+    dep_map: dict[str, list[str]] = {}
+    for task in tasks:
+        if not isinstance(task, dict) or not task.get("id"):
+            continue
+        deps = task.get("depends_on", [])
+        for dep in deps:
+            if dep not in ids:
+                errors.append(f"tasks.json task {task['id']} depends on unknown task {dep!r}")
+        dep_map[task["id"]] = list(deps)
+
+    WHITE, GREY, BLACK = 0, 1, 2
+    color = {task_id: WHITE for task_id in dep_map}
+
+    def visit(node: str, path: list[str]) -> None:
+        color[node] = GREY
+        for dep in dep_map.get(node, []):
+            if color.get(dep) == GREY:
+                errors.append(f"tasks.json dependency cycle: {' -> '.join(path + [node, dep])}")
+            elif color.get(dep) == WHITE:
+                visit(dep, path + [node])
+        color[node] = BLACK
+
+    for task_id in dep_map:
+        if color[task_id] == WHITE:
+            visit(task_id, [])
+    return errors
+
+
+def resolve_unit(target: Path, requested: str | None) -> tuple[str | None, list[str]]:
+    """Return (unit, errors). Explicit --unit wins; otherwise the active unit."""
+    if requested:
+        return requested, []
+    index_path = target / ARTIFACT_ROOT / "index.json"
+    if not index_path.is_file():
+        return None, [f"missing {index_path}; pass --unit or run learning-ai-init"]
+    try:
+        index = json.loads(index_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return None, [f"cannot read {index_path}: {exc}"]
+    active = [u.get("id") for u in index.get("units", []) if u.get("status") == "active"]
+    if len(active) == 1:
+        return active[0], []
+    if not active:
+        return None, [f"no active unit in {index_path}; pass --unit"]
+    return None, [f"multiple active units in {index_path} ({', '.join(active)}); pass --unit"]
+
+
+def validate(target: Path, unit: str) -> list[str]:
+    unit_dir = target / ARTIFACT_ROOT / unit
+    if not unit_dir.is_dir():
+        return [f"unit directory not found: {unit_dir}"]
+
+    errors: list[str] = []
+
+    profile_path = unit_dir / "learner-profile.json"
+    if profile_path.is_file():
+        data = load_json(profile_path)
+        profile_errors, validated = schema_validate(
+            data,
+            target / LEARNING_DIR / "schemas" / "learner-profile.schema.json",
+            "learner-profile.json",
+        )
+        if not validated:
+            profile_errors = basic_profile_errors(data)
+        if not profile_errors and data.get("unit") not in (None, unit):
+            profile_errors = [f"learner-profile.json unit is {data['unit']!r}, expected {unit!r}"]
+        if not profile_errors:
+            print(f"ok: {ARTIFACT_ROOT}/{unit}/learner-profile.json validated")
+        else:
+            errors.extend(profile_errors)
+    else:
+        errors.append(f"missing: {profile_path}")
+
+    tasks_path = unit_dir / "tasks.json"
+    if tasks_path.is_file():
+        data = load_json(tasks_path)
+        schema_path = target / LEARNING_DIR / "schemas" / "tasks.schema.json"
+        tasks_errors, validated = schema_validate(data, schema_path, "tasks.json")
+        if not validated:
+            tasks_errors = basic_tasks_errors(data, unit)
+        if not tasks_errors:
+            print(f"ok: {ARTIFACT_ROOT}/{unit}/tasks.json validated")
+        else:
+            errors.extend(tasks_errors)
+    else:
+        errors.append(f"missing: {tasks_path}")
+
+    return errors
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Validate learning unit artifacts.")
+    parser.add_argument("target", type=Path, help="target project directory")
+    parser.add_argument("--unit", help="unit id to validate (default: the active unit)")
+    args = parser.parse_args(argv)
+    if args.unit and not UNIT_PATTERN.fullmatch(args.unit):
+        parser.error("--unit must look like <project>-<NNN>-<label>, e.g. catalog-001-node-setup")
+    return args
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    target = args.target.expanduser().resolve()
+    unit, errors = resolve_unit(target, args.unit)
+    if unit is None:
+        for error in errors:
+            print(f"error: {error}", file=sys.stderr)
+        return 1
+    errors.extend(validate(target, unit))
+    if errors:
+        for error in errors:
+            print(f"error: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

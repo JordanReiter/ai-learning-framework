@@ -1,0 +1,28 @@
+{
+  "schema_version": "0.1.0",
+  "unit": "__UNIT__",
+  "target_technologies": [],
+  "goal": "",
+  "desired_depth": "unassessed",
+  "setup_in_scope": null,
+  "testing_goal": null,
+  "testing_roles": {
+    "test_authoring": "undecided",
+    "test_infrastructure": "undecided",
+    "edge_case_regressions": "undecided"
+  },
+  "assessment_style": "undecided",
+  "constraints": [],
+  "known": [],
+  "likely_familiar": [],
+  "unassessed": [],
+  "needs_practice": [],
+  "assumptions": [],
+  "familiarity": {
+    "assessed_at": null,
+    "method": "self-report",
+    "scale": ["none", "heard_of", "some", "fluent"],
+    "areas": [],
+    "history": []
+  }
+}

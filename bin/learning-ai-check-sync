@@ -1,0 +1,24 @@
+#!/usr/bin/env python3
+"""Checkpoint gate: fail if tasks.md has drifted from tasks.json.
+
+Thin wrapper around `learning-ai-render-tasks --check` so the gate has a
+stable name. On drift it prints the diff and exits non-zero without writing.
+Usage:
+    learning-ai-check-sync <target> [--unit U]
+"""
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    render = Path(__file__).resolve().parent / "learning-ai-render-tasks"
+    result = subprocess.run([sys.executable, str(render), *args, "--check"])
+    return result.returncode
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

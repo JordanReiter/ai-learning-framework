@@ -1,0 +1,141 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.com/schemas/learner-profile.schema.json",
+  "title": "Learner profile",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "unit",
+    "target_technologies",
+    "goal",
+    "desired_depth",
+    "setup_in_scope",
+    "testing_goal",
+    "testing_roles",
+    "assessment_style",
+    "constraints",
+    "known",
+    "likely_familiar",
+    "unassessed",
+    "needs_practice",
+    "assumptions"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "pattern": "^\\d+\\.\\d+\\.\\d+$"
+    },
+    "unit": {
+      "type": "string",
+      "minLength": 1
+    },
+    "target_technologies": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "goal": {
+      "type": "string"
+    },
+    "desired_depth": {
+      "type": "string",
+      "enum": ["unassessed", "exposure", "working", "deep"]
+    },
+    "setup_in_scope": {
+      "type": ["boolean", "null"]
+    },
+    "testing_goal": {
+      "type": ["boolean", "null"],
+      "description": "Whether testing/verification is a learning outcome for this unit. Null means not decided yet."
+    },
+    "testing_roles": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["test_authoring", "test_infrastructure", "edge_case_regressions"],
+      "properties": {
+        "test_authoring": {"enum": ["undecided", "agent", "learner-representative", "learner-all"]},
+        "test_infrastructure": {"enum": ["undecided", "agent", "shared", "learner"]},
+        "edge_case_regressions": {"enum": ["undecided", "agent", "learner", "shared"]}
+      }
+    },
+    "assessment_style": {
+      "enum": ["undecided", "code_first", "explanation", "mixed"]
+    },
+    "constraints": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "known": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "likely_familiar": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "unassessed": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "needs_practice": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "assumptions": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "familiarity": {
+      "type": "object",
+      "description": "Per-area self-rated familiarity, used to set explanation depth per area. It is a separate axis from assistance level: a 'none' level means explain more, not assist more.",
+      "additionalProperties": false,
+        "required": ["assessed_at", "method", "scale", "areas", "history"],
+      "properties": {
+          "assessed_at": { "type": ["string", "null"] },
+        "method": { "type": "string" },
+        "scale": {
+          "type": "array",
+          "items": { "enum": ["none", "heard_of", "some", "fluent"] }
+        },
+          "areas": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["area", "level"],
+            "properties": {
+              "area": {
+                "type": "string",
+                "minLength": 1,
+                "description": "A skill facet, not a technology name: 'ES Modules' and 'Express' are separate areas even though both live under Node.js."
+              },
+              "level": { "enum": ["none", "heard_of", "some", "fluent"] },
+              "note": { "type": "string" },
+              "prediction": {
+                "type": "string",
+                "description": "Optional: the learner's own prediction of how hard this area will be for them. When calibration and prediction disagree, both are worth surfacing."
+              },
+              "required_by": { "type": "array", "items": { "type": "string" } }
+            }
+          },
+          "history": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["area", "from", "to", "date", "evidence", "learner_confirmed"],
+              "properties": {
+                "area": {"type": "string"},
+                "from": {"enum": ["none", "heard_of", "some", "fluent"]},
+                "to": {"enum": ["none", "heard_of", "some", "fluent"]},
+                "date": {"type": "string"},
+                "evidence": {"type": "array", "items": {"type": "string"}},
+                "learner_confirmed": {"const": true}
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

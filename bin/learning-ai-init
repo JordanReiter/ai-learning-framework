@@ -1,0 +1,1028 @@
+#!/usr/bin/env python3
+"""Install or refresh the learning module in a target project.
+
+Artifacts are organized as numbered learning units:
+
+    specs/guided-learning/<project>-<NNN>-<label>/   e.g. catalog-001-node-setup
+
+Each unit is one self-contained learning experience. Past units are kept;
+creating a new unit archives the currently active one. A project-level
+constitution and a unit index live alongside the unit directories.
+
+The script creates files but never deletes or renames anything. Files it
+manages are recorded in .learning/manifest.json and refresh automatically on
+later runs. Existing files it does not own are never overwritten.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from datetime import date
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+ASSETS = ROOT / "assets"
+DOCS = ROOT / "docs"
+LEARNING_DIR = ".learning"
+SPECS_DIR = "specs/guided-learning"
+SCHEMA_VERSION = "0.1.0"
+NAME_PATTERN = re.compile(r"^[a-z][a-z0-9-]*$")
+UNIT_PATTERN = re.compile(r"^([a-z][a-z0-9-]*)-(\d{3})-([a-z][a-z0-9-]*)$")
+
+UNIT_STATE_NAMES = {
+    "project-spec.md",
+    "learning-spec.md",
+    "baseline.md",
+    "learner-profile.json",
+    "learning-plan.json",
+    "tasks.json",
+    "tasks.md",
+    "misconceptions.json",
+    "journal.md",
+}
+
+
+def artifact_root(unit: str) -> str:
+    """User-facing artifacts live outside .learning, at specs/guided-learning/<unit>/."""
+    return f"{SPECS_DIR}/{unit}"
+
+
+def unit_state_keys(unit: str) -> set[str]:
+    """Unit artifacts and the project constitution are seeded once, never refreshed."""
+    keys = {f"{artifact_root(unit)}/{name}" for name in UNIT_STATE_NAMES}
+    keys.add(f"{SPECS_DIR}/constitution.md")
+    return keys
+
+
+AGENT_OPTIONS: list[tuple[str, str]] = [
+    ("github-copilot", "GitHub Copilot (CLI skills + VS Code prompt files)"),
+    ("opencode", "OpenCode"),
+    ("claude", "Claude Code"),
+    ("cursor", "Cursor"),
+    ("none", "Canonical files only (no agent adapters)"),
+]
+AGENT_KEYS = {key for key, _ in AGENT_OPTIONS}
+DEFAULT_AGENT = "github-copilot"
+
+ADAPTERS: dict[str, dict[str, str]] = {
+    "github-copilot": {
+        "root": ".github",
+        "command_dir": "prompts",
+        "command_suffix": ".prompt.md",
+        "frontmatter": "copilot",
+    },
+    "opencode": {"root": ".opencode", "command_dir": "commands", "command_suffix": ".md"},
+    "claude": {"root": ".claude", "command_dir": "commands", "command_suffix": ".md"},
+    "cursor": {
+        "root": ".cursor",
+        "command_dir": "commands",
+        "command_suffix": ".md",
+        "skill_field": "disable-model-invocation: true",
+    },
+}
+
+
+def sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def sha256_path(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def substitute(text: str, unit: str) -> str:
+    return text.replace("__UNIT__", unit)
+
+
+def next_unit_id(target: Path, project: str, label: str) -> str:
+    """Return the unit id for (project, label), allocating the next number."""
+    specs = target / SPECS_DIR
+    highest = 0
+    if specs.is_dir():
+        for entry in specs.iterdir():
+            match = UNIT_PATTERN.fullmatch(entry.name)
+            if match and match.group(1) == project and match.group(3) == label:
+                highest = max(highest, int(match.group(2)))
+    return f"{project}-{highest + 1:03d}-{label}"
+
+
+def find_existing_unit(target: Path, project: str, label: str) -> str | None:
+    """Return the exact unit id if this project/label pair already has a unit."""
+    specs = target / SPECS_DIR
+    if not specs.is_dir():
+        return None
+    matches = sorted(
+        entry.name
+        for entry in specs.iterdir()
+        if entry.is_dir()
+        and UNIT_PATTERN.fullmatch(entry.name)
+        and UNIT_PATTERN.fullmatch(entry.name).group(1) == project
+        and UNIT_PATTERN.fullmatch(entry.name).group(3) == label
+    )
+    if not matches:
+        return None
+    if len(matches) > 1:
+        raise SystemExit(
+            f"multiple existing units match --project {project} --label {label}: "
+            + ", ".join(matches)
+        )
+    return matches[0]
+
+
+def load_index(target: Path) -> dict:
+    path = target / SPECS_DIR / "index.json"
+    if not path.is_file():
+        return {"schema_version": SCHEMA_VERSION, "units": []}
+    try:
+        index = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise SystemExit(f"cannot read {path}: {exc}") from exc
+    index.setdefault("schema_version", SCHEMA_VERSION)
+    index.setdefault("units", [])
+    return index
+
+
+def register_unit(target: Path, index: dict, unit_id: str, project: str, label: str) -> list[str]:
+    """Add the unit to the index and archive previously active units.
+
+    Returns notes for the caller to print. Idempotent: re-running init for an
+    existing unit changes nothing in the index.
+    """
+    notes: list[str] = []
+    if any(entry.get("id") == unit_id for entry in index["units"]):
+        return notes
+    for entry in index["units"]:
+        if entry.get("status") == "active":
+            entry["status"] = "archived"
+            notes.append(f"archived unit: {entry['id']}")
+    index["units"].append(
+        {
+            "id": unit_id,
+            "project": project,
+            "label": label,
+            "status": "active",
+            "created": date.today().isoformat(),
+        }
+    )
+    path = target / SPECS_DIR / "index.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(index, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return notes
+
+
+def render_tasks(data: dict) -> str:
+    """Render the human view of tasks.json. No state is stored here.
+
+    Format (authoritative):
+    - Header: `# Tasks`, blank line, `_Generated from tasks.json. Do not edit
+      by hand._`, blank line.
+    - One `## <milestone-id> — <title>` section per milestone, in
+      milestones[] order. Tasks whose milestone is not listed render under
+      `## <milestone> — Unassigned`.
+    - Within a milestone, tasks render in the milestone's task_ids order
+      (fallback: tasks[] array order), grouped as `### Project outcomes`
+      (kind "project") then `### Pedagogical outcomes` (kind "pedagogy");
+      empty sections are omitted.
+    - Project line: `- [x] T01 — Title (owner: learner, support: independent (L4))`.
+      Pedagogy line: no owner part.
+    - Checkbox is `[x]` only when status == "done"; otherwise `[ ]`.
+    - A status other than "done" or "todo" is appended inside the parentheses
+      as `, status: <value>`.
+    - One blank line after each section; single trailing newline.
+    """
+    lines = ["# Tasks", "", "_Generated from tasks.json. Do not edit by hand._", ""]
+    tasks = data.get("tasks", [])
+
+    if not tasks:
+        lines.append("No tasks yet.")
+        return "\n".join(lines) + "\n"
+
+    ordered: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for milestone in data.get("milestones", []):
+        milestone_id = milestone.get("id")
+        if milestone_id and milestone_id not in seen:
+            ordered.append((milestone_id, milestone.get("title", milestone_id)))
+            seen.add(milestone_id)
+
+    for task in tasks:
+        milestone_id = task.get("milestone", "")
+        if milestone_id and milestone_id not in seen:
+            ordered.append((milestone_id, "Unassigned"))
+            seen.add(milestone_id)
+
+    for milestone in data.get("milestones", []):
+        milestone_id = milestone.get("id", "")
+        if not milestone_id or milestone_id not in seen:
+            continue
+        ids = milestone.get("task_ids", [])
+        by_id = {task.get("id"): task for task in tasks}
+        in_milestone = [by_id[i] for i in ids if i in by_id]
+        in_milestone += [t for t in tasks if t.get("milestone", "") == milestone_id and t not in in_milestone]
+        ordered_tasks = in_milestone
+        lines.append(f"## {milestone_id} — {milestone.get('title', milestone_id)}")
+        lines.append("")
+        _render_groups(lines, ordered_tasks)
+        lines.append("")
+
+    unassigned = [
+        task
+        for task in tasks
+        if task.get("milestone", "") and task.get("milestone", "") not in
+        {m[0] for m in ordered}
+    ]
+    if unassigned:
+        lines.append("## Unassigned")
+        lines.append("")
+        _render_groups(lines, unassigned)
+        lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _render_groups(lines: list[str], group_tasks: list[dict]) -> None:
+    for kind, heading in (
+        ("project", "Project outcomes"),
+        ("pedagogy", "Pedagogical outcomes"),
+    ):
+        group = [t for t in group_tasks if t.get("kind") == kind]
+        if not group:
+            continue
+        lines.append(f"### {heading}")
+        lines.append("")
+        for task in group:
+            mark = "x" if task.get("status") == "done" else " "
+            parts: list[str] = []
+            if kind == "project":
+                parts.append(f"owner: {task.get('owner', '?')}")
+            level = task.get("assistance_level")
+            if level:
+                parts.append(f"support: {ASSISTANCE_LABELS.get(level, level)} ({level})")
+            status = task.get("status", "todo")
+            if status not in ("done", "todo"):
+                parts.append(f"status: {status}")
+            suffix = f" ({', '.join(parts)})" if parts else ""
+            lines.append(f"- [{mark}] {task.get('id', '?')} — {task.get('title', '')}{suffix}")
+        lines.append("")
+
+
+ASSISTANCE_LABELS = {
+    "L0": "agent-led",
+    "L1": "walkthrough",
+    "L2": "guided",
+    "L3": "learner-led",
+    "L4": "independent",
+}
+
+
+def command_name(source: Path) -> str:
+    """Turn learn.baseline.md into learning-ai-baseline."""
+    raw = source.stem
+    if raw.startswith("learn."):
+        raw = raw[len("learn.") :]
+    return "learning-ai-" + raw.replace(".", "-")
+
+
+def adapted_command(source: Path, name: str, frontmatter: str = "") -> str:
+    lines = source.read_text(encoding="utf-8").splitlines()
+    if lines and lines[0].startswith("# "):
+        lines[0] = f"# /{name}"
+    return frontmatter + "\n".join(lines) + "\n"
+
+
+def add_frontmatter_field(text: str, field: str) -> str:
+    lines = text.splitlines()
+    if not lines or lines[0] != "---":
+        return text
+    for index in range(1, len(lines)):
+        if lines[index] == "---":
+            break
+        if lines[index].startswith("description:"):
+            lines.insert(index + 1, field)
+            return "\n".join(lines) + "\n"
+    return text
+
+
+def copilot_frontmatter(name: str) -> str:
+    phase = name.removeprefix("learning-ai-").replace("-", " ")
+    return (
+        "---\n"
+        f"name: {name}\n"
+        f"description: Guided learning phase — {phase}.\n"
+        "agent: agent\n"
+        "---\n\n"
+    )
+
+
+def agent_adapter_items(agent: str, skill_text: str) -> list[tuple[Path, str]]:
+    """Return agent-discoverable files for the selected system."""
+    if agent == "none":
+        return []
+
+    commands: list[tuple[str, str]] = []
+    command_sources = ASSETS / "commands"
+    if command_sources.is_dir():
+        for source in sorted(command_sources.iterdir()):
+            if source.is_file():
+                commands.append((command_name(source), source))
+
+    config = ADAPTERS.get(agent)
+    if config is None:
+        return []
+
+    root = Path(config["root"])
+    skill = skill_text
+    if "skill_field" in config:
+        skill = add_frontmatter_field(skill, config["skill_field"])
+
+    items: list[tuple[Path, str]] = [
+        (root / "skills/guided-learning/SKILL.md", skill)
+    ]
+    for name, source in commands:
+        frontmatter = copilot_frontmatter(name) if config.get("frontmatter") == "copilot" else ""
+        destination = root / config["command_dir"] / f"{name}{config['command_suffix']}"
+        items.append((destination, adapted_command(source, name, frontmatter)))
+
+    return items
+
+
+def build_install_items(
+    unit: str, agent: str, include_artifacts: bool = True
+) -> list[tuple[Path, str]]:
+    """Return (path relative to target, content) pairs to install."""
+    items: list[tuple[Path, str]] = []
+    learning = Path(LEARNING_DIR)
+
+    def add_tree(source_root: Path, destination_root: Path) -> None:
+        if not source_root.is_dir():
+            return
+        for source in sorted(source_root.rglob("*")):
+            if source.is_file():
+                relative = source.relative_to(source_root)
+                add_file(destination_root / relative, source.read_text(encoding="utf-8"))
+
+    def add_file(destination: Path, content: str) -> None:
+        items.append((destination, content))
+
+    add_tree(ASSETS / "commands", learning / "commands")
+    add_tree(ASSETS / "skills", learning / "skills")
+    add_tree(ASSETS / "schemas", learning / "schemas")
+    add_tree(ASSETS / "docs", learning / "docs")
+    add_tree(ASSETS / "scripts", learning / "scripts")
+    add_tree(DOCS, learning / "docs")
+    add_tree(ASSETS / "templates", learning / "templates")
+
+    skill_source = ASSETS / "skills" / "guided-learning" / "SKILL.md"
+    skill_text = (
+        skill_source.read_text(encoding="utf-8") if skill_source.is_file() else ""
+    )
+    items.extend(agent_adapter_items(agent, skill_text))
+
+    if not include_artifacts:
+        return items
+
+    # Global constitution (project-level), seeded once.
+    constitution_src = ASSETS / "templates" / "constitution.md"
+    if constitution_src.is_file():
+        add_file(Path("specs/guided-learning/constitution.md"), constitution_src.read_text(encoding="utf-8"))
+
+    unit_root = Path(artifact_root(unit))
+    templates = ASSETS / "templates"
+    if templates.is_dir():
+        for template in sorted(templates.iterdir()):
+            if template.name == "constitution.md":
+                continue
+            if template.is_file():
+                add_file(
+                    unit_root / template.name,
+                    substitute(template.read_text(encoding="utf-8"), unit),
+                )
+
+    tasks_template = templates / "tasks.json"
+    if tasks_template.is_file():
+        tasks_data = json.loads(substitute(tasks_template.read_text(encoding="utf-8"), unit))
+        add_file(unit_root / "tasks.md", render_tasks(tasks_data))
+
+    add_file(unit_root / "evidence" / ".gitkeep", "")
+    return items
+
+
+FAMILIARITY_AREAS = {
+    "python": [
+        ("Python basics", [
+            "No experience yet",
+            "I can recognize indentation, variables, and follow simple Python code",
+            "I can write small scripts using common data structures and control flow",
+            "I can comfortably build and debug Python programs",
+        ]),
+        ("Python functions and classes", [
+            "I have not used functions or classes in Python",
+            "I can recognize a simple function or class when I see one",
+            "I can write functions and simple classes for a project",
+            "I can choose and use these features comfortably in larger code",
+        ]),
+        ("Advanced Python features", [
+            "I have not used these features",
+            "I recognize ideas like decorators or dataclasses",
+            "I have used decorators, dataclasses, or similar features in code",
+            "I can reason about less common Python behavior and advanced features",
+        ]),
+    ],
+    "javascript": [
+        ("JavaScript basics", [
+            "No experience yet",
+            "I can recognize variables, conditions, and simple JavaScript code",
+            "I can write small programs using functions, arrays, and objects",
+            "I can comfortably build and debug JavaScript programs",
+        ]),
+        ("Asynchronous JavaScript", [
+            "I have not used asynchronous JavaScript",
+            "I recognize promises or async/await when I see them",
+            "I can use promises or async/await in a project",
+            "I can reason about asynchronous flow and common failure cases",
+        ]),
+    ],
+    "typescript": [
+        ("TypeScript", [
+            "No experience yet",
+            "I recognize type annotations and can follow simple typed code",
+            "I can add types to functions, objects, and project code",
+            "I can design and troubleshoot types in a larger codebase",
+        ])
+    ],
+    "node": [
+        ("Node.js runtime and npm", [
+            "No experience yet",
+            "I recognize Node.js, npm, and package.json",
+            "I can run scripts and manage dependencies in a Node project",
+            "I can structure, debug, and maintain Node.js applications",
+        ]),
+        ("ES Modules", [
+            "I have not used import/export",
+            "I recognize import/export syntax, though I mostly use another module style",
+            "I can use import/export in a Node.js project",
+            "I can troubleshoot module boundaries and package configuration",
+        ]),
+    ],
+}
+
+
+def collect_familiarity(targets: list[str]) -> dict | None:
+    """Collect optional recognition-based self-ratings for supported skill areas."""
+    if not sys.stdin.isatty():
+        return None
+    keys: set[str] = set()
+    for target in targets:
+        value = target.lower()
+        if "python" in value:
+            keys.add("python")
+        if "javascript" in value or "js" == value.strip():
+            keys.add("javascript")
+        if "typescript" in value:
+            keys.add("typescript")
+        if "node" in value:
+            keys.add("node")
+    questions = [q for key in sorted(keys) for q in FAMILIARITY_AREAS.get(key, [])]
+    if not questions:
+        return None
+    print("\nOptional familiarity check (self-rating, not a test). Use ↑/↓ and Enter; q skips an area.")
+    answers = []
+    scale = ["none", "heard_of", "some", "fluent"]
+    for area, descriptions in questions:
+        index = select_from_menu(area + ": choose the description that fits best", descriptions + ["Not sure / skip"], 0)
+        if index is None or index == len(descriptions):
+            continue
+        answers.append({"area": area, "level": scale[index], "note": descriptions[index]})
+    return {
+        "assessed_at": date.today().isoformat(),
+        "method": "self-report recognition questionnaire",
+        "scale": scale,
+        "areas": answers,
+    }
+
+
+def load_manifest(path: Path) -> dict:
+    if not path.is_file():
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "agent": None,
+            "units": [],
+            "managed": {},
+            "initialized": [],
+        }
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise SystemExit(f"cannot read manifest {path}: {exc}") from exc
+    manifest.setdefault("schema_version", SCHEMA_VERSION)
+    manifest.setdefault("agent", None)
+    manifest.setdefault("dev_mode", False)
+    if "units" not in manifest:
+        # Legacy manifests used "runs"; the run-id concept is retired. Old
+        # unit directories are left untouched on disk.
+        manifest["units"] = []
+    manifest.setdefault("managed", {})
+    manifest.setdefault("initialized", [])
+
+    # Earlier versions stored paths relative to .learning. Convert them once.
+    normalized: dict[str, str] = {}
+    for key, digest in manifest["managed"].items():
+        if key.startswith(LEARNING_DIR + "/") or key.endswith("SKILL.md") or "/commands/" in key or "/prompts/" in key:
+            normalized[key] = digest
+        else:
+            normalized[f"{LEARNING_DIR}/{key}"] = digest
+    manifest["managed"] = normalized
+    return manifest
+
+
+def select_agent(args: argparse.Namespace, manifest: dict) -> str:
+    if args.agent:
+        return args.agent
+    saved = manifest.get("agent")
+    if saved in AGENT_KEYS:
+        return saved
+    if not sys.stdin.isatty():
+        return DEFAULT_AGENT
+
+    labels = [f"{label}{' (default)' if key == DEFAULT_AGENT else ''}" for key, label in AGENT_OPTIONS]
+    index = next(i for i, (key, _) in enumerate(AGENT_OPTIONS) if key == DEFAULT_AGENT)
+    chosen = select_from_menu("Select the AI system this project will use:", labels, index)
+    if chosen is None:
+        return DEFAULT_AGENT
+    return AGENT_OPTIONS[chosen][0]
+
+
+def select_from_menu(prompt: str, options: list[str], default_index: int = 0) -> int | None:
+    """Arrow-key menu on a TTY, numbered fallback otherwise. Return None for skip."""
+    if not options:
+        return None
+    if not sys.stdin.isatty() or not sys.stdout.isatty() or not sys.stdin.encoding:
+        for i, option in enumerate(options, 1):
+            print(f"  {i}. {option}")
+        try:
+            raw = input(f"{prompt} Choice [{default_index + 1}]: ").strip()
+        except EOFError:
+            raw = ""
+        if not raw:
+            return default_index
+        if raw.isdigit() and 1 <= int(raw) <= len(options):
+            return int(raw) - 1
+        print("Invalid selection; using the default.", file=sys.stderr)
+        return default_index
+
+    try:
+        import termios
+        import tty
+        import select
+    except ImportError:
+        for i, option in enumerate(options, 1):
+            print(f"  {i}. {option}")
+        try:
+            raw = input(f"{prompt} Choice [{default_index + 1}]: ").strip()
+        except EOFError:
+            raw = ""
+        return int(raw) - 1 if raw.isdigit() and 1 <= int(raw) <= len(options) else default_index
+
+    index = max(0, min(default_index, len(options) - 1))
+    fd = sys.stdin.fileno()
+    previous = termios.tcgetattr(fd)
+    try:
+        tty.setraw(fd)
+        while True:
+            sys.stdout.write("\r\x1b[2K" + prompt + " (↑/↓, Enter; q to skip)\n")
+            for i, option in enumerate(options):
+                marker = ">" if i == index else " "
+                sys.stdout.write(f"{marker} {option}\x1b[K\n")
+            sys.stdout.flush()
+            key = sys.stdin.read(1)
+            if key in ("\r", "\n"):
+                return index
+            if key in ("q", "Q", "\x1b"):
+                return None
+            if key == "\x03":
+                raise KeyboardInterrupt
+            if key == "\x1b" and select.select([sys.stdin], [], [], 0.05)[0]:
+                sequence = sys.stdin.read(2)
+                if sequence == "[A":
+                    index = (index - 1) % len(options)
+                elif sequence == "[B":
+                    index = (index + 1) % len(options)
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, previous)
+        sys.stdout.write("\n")
+        sys.stdout.flush()
+
+
+def install_items(
+    base: Path, items: list[tuple[Path, str]], manifest: dict, preserve: set[str]
+) -> tuple[dict, list[str], list[str]]:
+    managed = manifest["managed"]
+    initialized = manifest["initialized"]
+    counts = {"created": 0, "unchanged": 0, "updated": 0, "skipped": 0}
+    conflicts: list[str] = []
+    refreshed: list[str] = []
+
+    for relative, content in items:
+        destination = base / relative
+        key = relative.as_posix()
+        desired = sha256_text(content)
+        is_state = key in preserve
+
+        if not destination.exists():
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_text(content, encoding="utf-8")
+            if is_state:
+                if key not in initialized:
+                    initialized.append(key)
+            else:
+                managed[key] = desired
+            counts["created"] += 1
+            continue
+
+        if is_state:
+            counts["unchanged"] += 1
+            continue
+
+        if sha256_path(destination) == desired:
+            counts["unchanged"] += 1
+            continue
+
+        if key in managed:
+            destination.write_text(content, encoding="utf-8")
+            managed[key] = desired
+            counts["updated"] += 1
+            refreshed.append(key)
+            continue
+
+        conflicts.append(f"{key} exists with different content and is not managed by learning-ai-init")
+        counts["skipped"] += 1
+
+    return counts, conflicts, refreshed
+
+
+PATH_LINK_DIR = Path.home() / ".local" / "bin"
+PATH_MARKER = "# learning-ai framework (added by learning-ai-init)"
+
+
+def detect_shell() -> tuple[str, str]:
+    """Return (name, path) of the user's login shell."""
+    shell_path = os.environ.get("SHELL", "")
+    if not shell_path:
+        return "", ""
+    return Path(shell_path).name, shell_path
+
+
+def shell_path_config(shell_name: str) -> dict | None:
+    """Per-shell config for making a PATH entry visible to fresh shells.
+
+    `sourced_non_interactively` says whether the rc file is read by plain
+    `<shell> -c` calls — how agents run commands.
+    """
+    home = Path.home()
+    if shell_name == "zsh":
+        return {
+            "file": home / ".zshenv",
+            "line": f'export PATH="{PATH_LINK_DIR}:$PATH"',
+            "sourced_non_interactively": True,
+        }
+    if shell_name == "bash":
+        # ~/.bashrc is read by interactive shells; non-interactive `bash -c`
+        # reads $BASH_ENV instead, so we cannot fully cover agents for bash.
+        return {
+            "file": home / ".bashrc",
+            "line": f'export PATH="{PATH_LINK_DIR}:$PATH"',
+            "sourced_non_interactively": False,
+            "caveat": (
+                "note: bash sources ~/.bashrc only for interactive shells; agent "
+                "calls like `bash -c ...` read $BASH_ENV instead and may still not "
+                "see the commands."
+            ),
+        }
+    if shell_name == "fish":
+        return {
+            "file": home / ".config" / "fish" / "conf.d" / "learning-ai-path.fish",
+            "line": f'set -gx PATH "{PATH_LINK_DIR}" $PATH',
+            "sourced_non_interactively": True,
+        }
+    if shell_name in ("sh", "dash", "ksh"):
+        return {
+            "file": home / ".profile",
+            "line": f'export PATH="{PATH_LINK_DIR}:$PATH"',
+            "sourced_non_interactively": False,
+            "caveat": (
+                "note: POSIX shells source ~/.profile only for login shells; "
+                "non-interactive agent calls may still not see the commands."
+            ),
+        }
+    return None
+
+
+def script_bin_dir() -> Path:
+    """The directory containing this script and its siblings."""
+    return Path(__file__).resolve().parent
+
+
+def existing_executables() -> list[Path]:
+    return sorted(p for p in script_bin_dir().glob("learning-ai-*") if os.access(p, os.X_OK))
+
+
+def link_needed(source: Path, link: Path) -> str | None:
+    """Return a reason the link should be (re)created, or None if it is already correct."""
+    if not link.exists() and not link.is_symlink():
+        return "missing"
+    if link.is_symlink() and link.resolve() == source.resolve():
+        return None
+    return "points elsewhere"
+
+
+def setup_path_links(interactive: bool, mode: str | None) -> int:
+    """Offer to symlink the learning-ai executables into a PATH directory.
+
+    mode: "ask" (default), "yes", or "no". Returns an exit code for the
+    overall init run (0 = fine, 1 = something needs attention).
+    """
+    if os.name == "nt":
+        print("note: Windows PATH setup is not supported yet; skipped")
+        return 0
+    executables = existing_executables()
+    if not executables:
+        print("note: no learning-ai executables found next to this script; skipping PATH setup")
+        return 0
+
+    if mode == "no":
+        return 0
+    if mode == "ask" and not interactive:
+        print("note: PATH setup skipped (non-interactive); pass --link to run it non-interactively")
+        return 0
+    if mode == "ask":
+        names = ", ".join(p.name for p in executables)
+        try:
+            raw = input(f"Symlink {names} into {PATH_LINK_DIR} so bare command names work? [Y/n] ")
+        except EOFError:
+            return 0
+        if raw.strip().lower() in ("n", "no"):
+            print("skipped PATH setup")
+            return 0
+
+    PATH_LINK_DIR.mkdir(parents=True, exist_ok=True)
+    problems: list[str] = []
+    for source in executables:
+        link = PATH_LINK_DIR / source.name
+        reason = link_needed(source, link)
+        if reason is None:
+            print(f"linked: {link} (already correct)")
+            continue
+        if reason == "points elsewhere":
+            problems.append(f"{link} exists and is not a symlink to {source}; left untouched")
+            continue
+        link.symlink_to(source)
+        print(f"linked: {link} -> {source}")
+
+    # Verify the commands resolve in a fresh, non-interactive call of the
+    # user's login shell (how agent shell tools run). If the link directory is
+    # not on PATH there, add a shell-appropriate PATH entry.
+    shell_name, shell_executable = detect_shell()
+    if not shell_name:
+        print(f"note: could not detect the login shell ($SHELL unset); symlinks created in {PATH_LINK_DIR}. Add it to PATH manually.")
+        if problems:
+            for problem in problems:
+                print(f"warning: {problem}", file=sys.stderr)
+        return 1 if problems else 0
+    config = shell_path_config(shell_name)
+    if config is None:
+        print(
+            f"note: no automatic PATH setup for shell {shell_name!r}; symlinks created "
+            f"in {PATH_LINK_DIR}. Add it to PATH manually."
+        )
+        if problems:
+            for problem in problems:
+                print(f"warning: {problem}", file=sys.stderr)
+        return 1 if problems else 0
+
+    entry_file: Path = config["file"]
+    line = f"{config['line']}  {PATH_MARKER}"
+    entry_file.parent.mkdir(parents=True, exist_ok=True)
+    already = entry_file.is_file() and PATH_MARKER in entry_file.read_text(encoding="utf-8")
+
+    found = ""
+    if config["sourced_non_interactively"]:
+        probe = "command -v learning-ai-validate"
+        try:
+            found = subprocess.run(
+                [shell_executable, "-c", probe], capture_output=True, text=True, timeout=10
+            ).stdout.strip()
+        except (OSError, subprocess.TimeoutExpired):
+            found = ""
+    if found:
+        print(f"note: commands resolve in a fresh {shell_name} call; no PATH entry needed")
+        if problems:
+            for problem in problems:
+                print(f"warning: {problem}", file=sys.stderr)
+        return 1 if problems else 0
+    if already:
+        print(f"note: PATH entry already present in {entry_file}; fresh-shell probe still failed")
+        if problems:
+            for problem in problems:
+                print(f"warning: {problem}", file=sys.stderr)
+        return 1 if problems else 0
+
+    if mode == "ask" and interactive:
+        try:
+            raw = input(
+                f"{PATH_LINK_DIR} is not on PATH in fresh {shell_name} calls. "
+                f"Append a PATH entry to {entry_file}? [Y/n] "
+            )
+        except EOFError:
+            raw = "n"
+        if raw.strip().lower() in ("n", "no"):
+            print(f"skipped {entry_file} update")
+            if problems:
+                for problem in problems:
+                    print(f"warning: {problem}", file=sys.stderr)
+            return 1 if problems else 0
+
+    with entry_file.open("a", encoding="utf-8") as handle:
+        handle.write(line + "\n")
+    print(f"updated: {entry_file} ({line})")
+    if config.get("caveat"):
+        print(config["caveat"])
+    if problems:
+        for problem in problems:
+            print(f"warning: {problem}", file=sys.stderr)
+    return 1 if problems else 0
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Install or refresh the learning module in a target project."
+    )
+    parser.add_argument("target", type=Path, help="target project directory")
+    parser.add_argument(
+        "--project",
+        help="learning project name, used in the unit directory name (e.g. catalog)",
+    )
+    parser.add_argument(
+        "--label",
+        help="unit label, used in the unit directory name (e.g. node-setup)",
+    )
+    parser.add_argument(
+        "--agent",
+        choices=sorted(AGENT_KEYS),
+        help="target AI system; skips the interactive selector",
+    )
+    parser.add_argument(
+        "--refresh-only",
+        action="store_true",
+        help="refresh managed files without seeding unit artifacts",
+    )
+    link_group = parser.add_mutually_exclusive_group()
+    link_group.add_argument(
+        "--link",
+        action="store_true",
+        help="create the PATH symlinks without asking (also adds ~/.zshenv PATH entry if needed)",
+    )
+    link_group.add_argument(
+        "--no-link",
+        action="store_true",
+        help="skip the PATH symlink setup entirely",
+    )
+    parser.add_argument(
+        "--dev-mode",
+        choices=("on", "off"),
+        help="set framework development mode: when on, framework friction may be routed to .learning/feedback/ (default off)",
+    )
+    args = parser.parse_args(argv)
+    if not args.refresh_only:
+        if not args.project or not args.label:
+            parser.error("--project and --label are required unless --refresh-only is given")
+        for value, name in ((args.project, "--project"), (args.label, "--label")):
+            if not NAME_PATTERN.fullmatch(value):
+                parser.error(
+                    f"{name} must start with a lowercase letter and contain only "
+                    "lowercase letters, digits, or hyphens"
+                )
+    return args
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    target = args.target.expanduser().resolve()
+    if target.exists() and not target.is_dir():
+        print(f"target is not a directory: {target}", file=sys.stderr)
+        return 2
+
+    target.mkdir(parents=True, exist_ok=True)
+    learning = target / LEARNING_DIR
+    learning.mkdir(parents=True, exist_ok=True)
+
+    manifest_path = learning / "manifest.json"
+    manifest = load_manifest(manifest_path)
+    if args.dev_mode:
+        manifest["dev_mode"] = args.dev_mode == "on"
+    agent = select_agent(args, manifest)
+    previous_agent = manifest.get("agent")
+    manifest["agent"] = agent
+
+    if args.refresh_only:
+        items = build_install_items("unused", agent, include_artifacts=False)
+        preserve: set[str] = set()
+    else:
+        unit = find_existing_unit(target, args.project, args.label)
+        created_new = unit is None
+        if created_new:
+            unit = next_unit_id(target, args.project, args.label)
+        index = load_index(target)
+        notes = register_unit(target, index, unit, args.project, args.label)
+        items = build_install_items(unit, agent, include_artifacts=True)
+        preserve = unit_state_keys(unit)
+        profile_path = target / artifact_root(unit) / "learner-profile.json"
+        if created_new and profile_path.is_file() and sys.stdin.isatty():
+            try:
+                profile = json.loads(profile_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                profile = None
+            if isinstance(profile, dict) and not profile.get("familiarity", {}).get("areas"):
+                print("\nOptional setup questions help tailor explanations; skip any you cannot rate.")
+                targets: list[str] = []
+                try:
+                    raw_targets = input("What language/technology will this unit focus on? (comma-separated, blank to skip): ").strip()
+                except EOFError:
+                    raw_targets = ""
+                if raw_targets:
+                    targets = [part.strip() for part in raw_targets.split(",") if part.strip()]
+                    profile["target_technologies"] = targets
+                goal = input("What would you like to be able to build or do? (blank to skip): ").strip()
+                if goal:
+                    profile["goal"] = goal
+                depth_options = ["Unassessed / skip", "Exposure — recognize the main ideas", "Working — build and modify a real project", "Deep — explore design trade-offs and internals"]
+                depth = select_from_menu("Desired learning depth", depth_options, 0)
+                if depth:
+                    profile["desired_depth"] = ["unassessed", "exposure", "working", "deep"][depth]
+                setup = select_from_menu("Include technology setup as a learning task?", ["Not decided / skip", "Yes, learn setup", "No, I will handle setup"], 0)
+                if setup:
+                    profile["setup_in_scope"] = setup == 1
+                testing = select_from_menu("Is testing a learning goal for this unit?", ["Not decided / skip", "Yes", "No, focus elsewhere"], 0)
+                if testing:
+                    profile["testing_goal"] = testing == 1
+                assessment = select_from_menu("Preferred assessment style", ["Not decided / skip", "Code-first: build, run, and test", "Explanations / teach-back", "A mix"], 0)
+                if assessment:
+                    profile["assessment_style"] = ["undecided", "code_first", "explanation", "mixed"][assessment]
+                calibration = collect_familiarity(targets)
+                if calibration is not None:
+                    profile["familiarity"] = calibration
+                if testing and testing > 1:
+                    test_authoring = select_from_menu("Who should write representative tests?", ["Decide per task", "Agent", "Learner writes a representative set", "Learner writes all tests"], 0)
+                    if test_authoring:
+                        profile["testing_roles"]["test_authoring"] = ["undecided", "agent", "learner-representative", "learner-all"][test_authoring]
+                    test_setup = select_from_menu("Who should handle fixtures, mocks, and test helpers?", ["Decide per task", "Agent", "Shared", "Learner"], 0)
+                    if test_setup:
+                        profile["testing_roles"]["test_infrastructure"] = ["undecided", "agent", "shared", "learner"][test_setup]
+                    edge_tests = select_from_menu("Who should add extra edge-case regression tests?", ["Decide per task", "Agent", "Shared", "Learner"], 0)
+                    if edge_tests:
+                        profile["testing_roles"]["edge_case_regressions"] = ["undecided", "agent", "shared", "learner"][edge_tests]
+                profile["assumptions"] = list(profile.get("assumptions", [])) + [
+                    "Setup preferences and familiarity levels are learner self-reports, not skill assessments."
+                ]
+                profile_path.write_text(json.dumps(profile, indent=2) + "\n", encoding="utf-8")
+        if unit not in manifest["units"]:
+            manifest["units"].append(unit)
+        for note in notes:
+            print(f"note: {note}")
+
+    counts, conflicts, refreshed = install_items(target, items, manifest, preserve)
+    manifest_path.write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+
+    if not args.refresh_only:
+        print(f"unit: {unit}" + (" (new)" if created_new else " (existing)"))
+
+    print(f"agent: {agent}")
+    print(f"dev_mode: {'on' if manifest.get('dev_mode') else 'off'}")
+    if previous_agent and previous_agent != agent:
+        print(f"note: previous adapter files for {previous_agent} were left in place")
+    print(
+        "installed {created} new, {unchanged} unchanged, {updated} refreshed, {skipped} skipped".format(**counts)
+    )
+    for key in refreshed:
+        print(f"refreshed: {key}")
+    if conflicts:
+        for conflict in conflicts:
+            print(f"conflict: {conflict}", file=sys.stderr)
+        print("Unmanaged existing files were left untouched.", file=sys.stderr)
+        return 1
+
+    mode = "yes" if args.link else "no" if args.no_link else "ask"
+    path_exit = setup_path_links(interactive=sys.stdin.isatty(), mode=mode)
+    return max(0, path_exit) if path_exit else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

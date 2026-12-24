@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""Set one task's verification in tasks.json, deterministically.
+
+One change per invocation. The script reads tasks.json, applies exactly the
+requested change to exactly one task, schema-validates the result, writes
+tasks.json, and regenerates tasks.md so the two never drift. Never hand-edit
+tasks.json or tasks.md for verification changes; call this script once per
+change.
+
+Usage:
+    learning-ai-set-verification <target> --task T05 --value "npm test" \
+        [--type command] [--coverage-min 80] [--unit <unit>]
+
+Only the given fields change; everything else (ids, statuses, refs, ordering)
+is preserved byte-for-value. Refuses unknown tasks and invalid types; refuses
+to write if the result would not validate.
+"""
+from __future__ import annotations
+
+import argparse
+import importlib.machinery  # noqa: F401  (needed for SourceFileLoader below)
+import importlib.util
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+ARTIFACT_ROOT = "specs/guided-learning"
+VALID_TYPES = ("command", "explanation", "modification", "debug")
+
+
+def resolve_unit(target: Path, requested: str | None) -> str:
+    if requested:
+        return requested
+    index_path = target / ARTIFACT_ROOT / "index.json"
+    if not index_path.is_file():
+        raise SystemExit(f"missing {index_path}; pass --unit or run learning-ai-init")
+    index = json.loads(index_path.read_text(encoding="utf-8"))
+    active = [u.get("id") for u in index.get("units", []) if u.get("status") == "active"]
+    if len(active) != 1:
+        raise SystemExit(f"expected exactly one active unit in {index_path} (found: {', '.join(active) or 'none'}); pass --unit")
+    return active[0]
+
+
+def load_render_module():
+    path = Path(__file__).resolve().parent / "learning-ai-init"
+    spec = importlib.util.spec_from_loader(
+        "learning_ai_init_render", importlib.machinery.SourceFileLoader("learning_ai_init_render", str(path))
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def basic_validate(data: dict, unit: str) -> list[str]:
+    """Fallback checks mirroring learning-ai-validate (used when jsonschema is absent)."""
+    errors: list[str] = []
+    if not re_fullmatch(r"\d+\.\d+\.\d+", str(data.get("schema_version", ""))):
+        errors.append("tasks.json schema_version must be N.N.N")
+    if data.get("unit") != unit:
+        errors.append(f"tasks.json unit is {data.get('unit')!r}, expected {unit!r}")
+    ids = [t.get("id") for t in data.get("tasks", [])]
+    if len(ids) != len(set(ids)):
+        errors.append("duplicate task ids")
+    for task in data.get("tasks", []):
+        if task.get("status") not in ("todo", "in_progress", "blocked", "done", "revisit"):
+            errors.append(f"task {task.get('id')} has invalid status")
+        v = task.get("verification", {})
+        if v.get("type") not in VALID_TYPES:
+            errors.append(f"task {task.get('id')} has invalid verification type")
+    return errors
+
+
+def re_fullmatch(pattern: str, value: str):
+    import re
+    return re.fullmatch(pattern, value)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Set one task's verification in tasks.json.")
+    parser.add_argument("target", type=Path, help="target project directory")
+    parser.add_argument("--unit", help="unit id (default: the active unit)")
+    parser.add_argument("--task", required=True, help="task id, e.g. T05")
+    parser.add_argument("--type", choices=VALID_TYPES, help="verification type (default: keep existing)")
+    parser.add_argument("--value", help="verification value: the command to run, or the check description")
+    parser.add_argument("--coverage-min", type=float, help="minimum coverage percent; omit to keep existing (use --clear-coverage-min to remove)")
+    parser.add_argument("--clear-coverage-min", action="store_true", help="remove coverage_min if present")
+    args = parser.parse_args(argv)
+
+    if not args.value and not args.type and args.coverage_min is None and not args.clear_coverage_min:
+        parser.error("nothing to change: pass --value and/or --type and/or coverage options")
+
+    target = args.target.expanduser().resolve()
+    unit = resolve_unit(target, args.unit)
+    tasks_path = target / ARTIFACT_ROOT / unit / "tasks.json"
+    if not tasks_path.is_file():
+        raise SystemExit(f"missing {tasks_path}")
+    data = json.loads(tasks_path.read_text(encoding="utf-8"))
+
+    task = next((t for t in data.get("tasks", []) if t.get("id") == args.task), None)
+    if task is None:
+        raise SystemExit(f"unknown task id {args.task!r} in {tasks_path}")
+
+    verification = task.setdefault("verification", {"type": "command", "value": ""})
+    before = json.dumps(verification, sort_keys=True)
+
+    if args.type:
+        verification["type"] = args.type
+    if args.value is not None:
+        if not args.value.strip():
+            raise SystemExit("--value must not be empty")
+        verification["value"] = args.value.strip()
+    if args.coverage_min is not None:
+        if not 0 <= args.coverage_min <= 100:
+            parser.error("--coverage-min must be between 0 and 100")
+        if args.type and args.type != "command" and args.clear_coverage_min is False:
+            print("note: coverage_min only applies to command-type checks; set anyway", file=sys.stderr)
+        verification["coverage_min"] = args.coverage_min
+    if args.clear_coverage_min:
+        verification.pop("coverage_min", None)
+    if verification.get("type") != "command":
+        verification.pop("coverage_min", None)
+    if not verification.get("value"):
+        raise SystemExit(f"task {args.task} verification has no value; pass --value")
+
+    after = json.dumps(verification, sort_keys=True)
+    if before == after:
+        print(f"no change: {args.task} verification already as requested")
+        return 0
+
+    # Validate before writing: schema when available, basic checks otherwise.
+    schema_path = target / ".learning" / "schemas" / "tasks.schema.json"
+    errors: list[str] = []
+    try:
+        import jsonschema
+        if schema_path.is_file():
+            schema = json.loads(schema_path.read_text(encoding="utf-8"))
+            try:
+                jsonschema.validate(instance=data, schema=schema)
+            except jsonschema.ValidationError as exc:
+                errors.append(f"tasks.json: {exc.message}")
+    except ImportError:
+        errors.extend(basic_validate(data, unit))
+    if errors:
+        for error in errors:
+            print(f"error: {error}", file=sys.stderr)
+        print("nothing written", file=sys.stderr)
+        return 1
+
+    tasks_path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(f"set: {args.task} verification")
+    print(f"  before: {before}")
+    print(f"  after:  {after}")
+
+    # Regenerate tasks.md so the two never drift.
+    module = load_render_module()
+    md_path = target / ARTIFACT_ROOT / unit / "tasks.md"
+    md_path.write_text(module.render_tasks(data), encoding="utf-8")
+    print(f"rendered: {md_path}")
+
+    # Final gate for reassurance.
+    gate = subprocess.run(
+        [sys.executable, str(Path(__file__).resolve().parent / "learning-ai-validate"), str(target), "--unit", unit],
+        capture_output=True, text=True,
+    )
+    for line in (gate.stdout + gate.stderr).strip().splitlines():
+        print(f"  gate: {line}")
+    return gate.returncode
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
